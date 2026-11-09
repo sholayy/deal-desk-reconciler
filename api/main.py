@@ -170,7 +170,7 @@ def _build_joined_dataframe(request: ReconcileRequest) -> pd.DataFrame:
     # Rename NS fields to the shared concept vocabulary with _ns suffix.
     ns_renames = {
         "engagement_value": "contract_value_ns",
-        "program_lead": "opportunity_owner_ns",
+        "commercial_contact": "opportunity_owner_ns",
         "account": "customer_name_ns",
         "delivery_squad": "delivery_squad_ns",
         "updated_at": "last_modified_ts_ns",
@@ -224,7 +224,7 @@ def _reconcile_contract() -> dict:
                 "rule": "ownership",
                 "owner": "netsuite",
                 "reason": "Delivery owns squad assignments.",
-                "salesforce_only": True,
+                "netsuite_only": True,
             },
         },
         "contract_gaps": {
