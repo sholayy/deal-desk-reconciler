@@ -83,6 +83,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from config import load_config
+
 
 # -------------------------------------------------------------------
 # Name pools
@@ -253,6 +255,36 @@ def generate_dataset(
 
     rng = np.random.default_rng(random_seed)
 
+    # Load the validated field mapping. Every native source-system column
+    # name below comes from field_mapping.yaml, not a hardcoded literal.
+    # The reviewer's integrity audit (see AUDIT_NOTES) traced the owned-field
+    # drift bug back to three places that each hardcoded their own view of
+    # what NS calls the commercial owner. The generator is one of them; this
+    # block is the fix.
+    _cfg = load_config()
+    _m = _cfg.mapping
+    _concepts = _m["concepts"]
+    _gaps = _m["contract_gap_fields"]
+    SF_ID = _m["shared_key"]["salesforce"]
+    NS_ID = _m["shared_key"]["netsuite"]
+    NS_PREFIX = _m["shared_key"].get("ns_prefix", "")
+    SF_TS = _m["timestamps"]["salesforce"]
+    NS_TS = _m["timestamps"]["netsuite"]
+    CUSTOMER_NAME_SF = _concepts["customer_name"]["salesforce"]
+    CUSTOMER_NAME_NS = _concepts["customer_name"]["netsuite"]
+    CONTRACT_VALUE_SF = _concepts["contract_value"]["salesforce"]
+    CONTRACT_VALUE_NS = _concepts["contract_value"]["netsuite"]
+    APPROVAL_STATUS_SF = _concepts["commercial_approval_status"]["salesforce"]
+    OPP_OWNER_SF = _concepts["opportunity_owner"]["salesforce"]
+    OPP_OWNER_NS = _concepts["opportunity_owner"]["netsuite"]
+    STAGE_SF = _concepts["stage"]["salesforce"]
+    DELIVERY_SQUAD_NS = _concepts["delivery_squad"]["netsuite"]
+    KICKOFF_DATE_NS = _concepts["kickoff_date"]["netsuite"]
+    PROJECT_STATUS_NS = _concepts["project_status"]["netsuite"]
+    PROGRAM_LEAD_NS = _concepts["program_lead"]["netsuite"]
+    HANDOFF_SF = _gaps["handoff_flag"]["salesforce"]
+    HANDOFF_NS = _gaps["handoff_flag"]["netsuite"]
+
     # Base opportunity population: each opp gets an ID, a customer name,
     # a commercial owner, a contract value, and a last-modified timestamp.
     opportunity_ids = [f"OPP-{1000 + i:04d}" for i in range(n_opportunities)]
@@ -293,14 +325,14 @@ def generate_dataset(
     sf_records = []
     for i in range(n_opportunities):
         sf_records.append({
-            "opportunity_id": opportunity_ids[i],
-            "customer_name": customer_names[i],
-            "contract_value_usd": contract_values_usd[i],
-            "commercial_approval_status": "Approved",
-            "opportunity_owner": owners[i],
-            "stage": "Approved",
-            "last_modified_ts": sf_timestamps[i].isoformat(),
-            "handoff_submitted": True,
+            SF_ID: opportunity_ids[i],
+            CUSTOMER_NAME_SF: customer_names[i],
+            CONTRACT_VALUE_SF: contract_values_usd[i],
+            APPROVAL_STATUS_SF: "Approved",
+            OPP_OWNER_SF: owners[i],
+            STAGE_SF: "Approved",
+            SF_TS: sf_timestamps[i].isoformat(),
+            HANDOFF_SF: True,
             "sf_record_id": f"0066g000{1000 + i:07d}",
         })
 
@@ -308,16 +340,16 @@ def generate_dataset(
     ns_records = []
     for i in range(n_opportunities):
         ns_records.append({
-            "ns_project_id": f"NS-OPP-{1000 + i:04d}",
-            "account": customer_names[i],
-            "engagement_value": contract_values_usd[i],
-            "commercial_contact": owners[i],
-            "delivery_squad": _SQUAD_NAMES[i % len(_SQUAD_NAMES)],
-            "kickoff_date": (sf_timestamps[i] + timedelta(days=14)).date().isoformat(),
-            "project_status": "InProgress",
-            "program_lead": program_leads[i],  # NS-only delivery role; distinct person from the commercial owner.
-            "updated_at": (sf_timestamps[i] + timedelta(hours=float(rng.uniform(0, 4)))).isoformat(),
-            "handoff_received": True,
+            NS_ID: f"{NS_PREFIX}OPP-{1000 + i:04d}",
+            CUSTOMER_NAME_NS: customer_names[i],
+            CONTRACT_VALUE_NS: contract_values_usd[i],
+            OPP_OWNER_NS: owners[i],
+            DELIVERY_SQUAD_NS: _SQUAD_NAMES[i % len(_SQUAD_NAMES)],
+            KICKOFF_DATE_NS: (sf_timestamps[i] + timedelta(days=14)).date().isoformat(),
+            PROJECT_STATUS_NS: "InProgress",
+            PROGRAM_LEAD_NS: program_leads[i],  # NS-only delivery role; distinct person from the commercial owner.
+            NS_TS: (sf_timestamps[i] + timedelta(hours=float(rng.uniform(0, 4)))).isoformat(),
+            HANDOFF_NS: True,
         })
 
     # Inject drift patterns. Each is a deliberate modification of the
@@ -341,13 +373,13 @@ def generate_dataset(
     contract_drift_idx = rng.choice(all_indices, size=n_contract_drift, replace=False)
     for i in contract_drift_idx:
         shift_pct = rng.uniform(0.05, 0.15) * rng.choice([-1, 1])
-        ns_records[i]["engagement_value"] = round(
-            ns_records[i]["engagement_value"] * (1 + shift_pct)
+        ns_records[i][CONTRACT_VALUE_NS] = round(
+            ns_records[i][CONTRACT_VALUE_NS] * (1 + shift_pct)
         )
         # Ensure NS's updated_at is older than SF's last_modified_ts so
         # the recency rule picks SF. This models the realistic case where
         # the AE renegotiated after approval and SF holds the newer truth.
-        ns_records[i]["updated_at"] = (
+        ns_records[i][NS_TS] = (
             sf_timestamps[i] - timedelta(hours=float(rng.uniform(2, 48)))
         ).isoformat()
     summary["drift_counts"]["contract_value_drift"] = n_contract_drift
@@ -368,8 +400,8 @@ def generate_dataset(
         # Find the ns record for this opportunity (they may have been
         # filtered out already; skip if so).
         for ns in ns_records:
-            if ns["ns_project_id"] == f"NS-OPP-{1000 + int(i):04d}":
-                ns["handoff_received"] = False
+            if ns[NS_ID] == f"{NS_PREFIX}OPP-{1000 + int(i):04d}":
+                ns[HANDOFF_NS] = False
                 break
     summary["drift_counts"]["contract_gap"] = n_contract_gap
 
@@ -387,12 +419,12 @@ def generate_dataset(
     )
     for i in owned_drift_idx:
         for ns in ns_records:
-            if ns["ns_project_id"] == f"NS-OPP-{1000 + int(i):04d}":
+            if ns[NS_ID] == f"{NS_PREFIX}OPP-{1000 + int(i):04d}":
                 # Replace with a different commercial owner from the pool so
                 # the classifier sees an actual mismatch against SF.
-                current = ns["commercial_contact"]
+                current = ns[OPP_OWNER_NS]
                 candidates = [o for o in owner_pool if o != current]
-                ns["commercial_contact"] = str(rng.choice(candidates))
+                ns[OPP_OWNER_NS] = str(rng.choice(candidates))
                 break
     summary["drift_counts"]["owned_field_drift"] = n_owned_drift
 
