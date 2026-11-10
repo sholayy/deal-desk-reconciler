@@ -25,6 +25,12 @@ import requests
 import yaml
 from dateutil import parser as date_parser
 
+# Shared configuration loader and dataframe normalizer. Before this module
+# landed, reconcile.py loaded field_mapping.yaml inline and carried its own
+# copy of the rename logic. The API adapter and the synthetic generator
+# shipped bugs because they re-implemented that logic independently.
+from config import load_config, normalize_dataframes
+
 # Pure business logic lives in rules.py so any caller (n8n, FastAPI, a
 # scheduled job, a test) can import and apply the SOP without pulling in the
 # I/O layer. reconcile.py is one caller: it loads CSVs, runs the classifier,
@@ -100,57 +106,19 @@ def _set_salesforce_base_url(contract):
 
 def load_data():
     """
-    Reads the two CSV exports and the two YAML configs.
-
-    Applies the field mapping so NetSuite columns are renamed to
-    the SOP's concept names. From this point onwards, both dataframes
-    speak the same vocabulary.
+    Reads the two CSV exports and delegates YAML loading and column
+    renaming to the shared config module. The return shape is preserved
+    so downstream callers (dashboard, Slack, audit log) are untouched.
     """
-
-    with open(CONTRACT_YAML, "r") as f:
-        contract = yaml.safe_load(f)
-
-    with open(FIELD_MAPPING_YAML, "r") as f:
-        mapping = yaml.safe_load(f)
-
+    cfg = load_config()
     sf_df = pd.read_csv(SALESFORCE_CSV)
     ns_df = pd.read_csv(NETSUITE_CSV)
-
-    ns_prefix = mapping["shared_key"]["ns_prefix"]
-    ns_id_col = mapping["shared_key"]["netsuite"]
-    ns_df[ns_id_col] = ns_df[ns_id_col].str.replace(ns_prefix, "", regex=False)
-
-    sf_id_col = mapping["shared_key"]["salesforce"]
-    ns_df = ns_df.rename(columns={ns_id_col: sf_id_col})
-
-    sf_ts_col = mapping["timestamps"]["salesforce"]
-    ns_ts_col = mapping["timestamps"]["netsuite"]
-    ns_df = ns_df.rename(columns={ns_ts_col: f"{sf_ts_col}_ns"})
-    sf_df = sf_df.rename(columns={sf_ts_col: f"{sf_ts_col}_sf"})
-
-    concept_rename_sf = {}
-    concept_rename_ns = {}
-
-    for concept, cols in mapping["concepts"].items():
-        if cols["salesforce"] is not None:
-            concept_rename_sf[cols["salesforce"]] = f"{concept}_sf"
-        if cols["netsuite"] is not None:
-            concept_rename_ns[cols["netsuite"]] = f"{concept}_ns"
-
-    sf_df = sf_df.rename(columns=concept_rename_sf)
-    ns_df = ns_df.rename(columns=concept_rename_ns)
-
-    for gap_name, cols in mapping.get("contract_gap_fields", {}).items():
-        if cols["salesforce"] is not None:
-            sf_df = sf_df.rename(columns={cols["salesforce"]: f"{gap_name}_sf"})
-        if cols["netsuite"] is not None:
-            ns_df = ns_df.rename(columns={cols["netsuite"]: f"{gap_name}_ns"})
-
+    sf_df, ns_df = normalize_dataframes(sf_df, ns_df, cfg.mapping)
     return {
         "sf_df": sf_df,
         "ns_df": ns_df,
-        "contract": contract,
-        "mapping": mapping,
+        "contract": cfg.contract,
+        "mapping": cfg.mapping,
     }
 
 
