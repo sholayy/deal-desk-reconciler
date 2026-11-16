@@ -32,12 +32,17 @@ Design notes the reviewer's ADR review and correction patch required:
 from __future__ import annotations
 
 from sqlalchemy import (
+    CHAR,
+    Boolean,
     CheckConstraint,
     Column,
+    Computed,
     DateTime,
     ForeignKeyConstraint,
     Index,
+    Integer,
     MetaData,
+    PrimaryKeyConstraint,
     String,
     Table,
     Text,
@@ -80,9 +85,31 @@ reconciliation_runs = Table(
         comment="Version or hash of contract.yaml used for this run.",
     ),
     Column("notes", Text, nullable=True),
+    # Phase 2 Increment 2a (ADR 0006): source input identity, expected
+    # evaluation count, and lifecycle policy version. Hash columns are
+    # nullable at the DB layer; the write helper enforces NOT NULL for
+    # runs under the evidence regime.
+    Column("salesforce_input_sha256", CHAR(64), nullable=True),
+    Column("mission_control_input_sha256", CHAR(64), nullable=True),
+    Column(
+        "expected_evaluation_count",
+        Integer,
+        nullable=False,
+        server_default="0",
+    ),
+    Column(
+        "lifecycle_policy_version",
+        Integer,
+        nullable=False,
+        server_default="1",
+    ),
     CheckConstraint(
         "status IN ('started', 'completed', 'failed')",
         name="reconciliation_runs_status_check",
+    ),
+    CheckConstraint(
+        "expected_evaluation_count >= 0",
+        name="reconciliation_runs_expected_count_nonnegative",
     ),
     # Secondary unique constraint so composite FKs can reference
     # (tenant_id, id). Required by the observations.reconciliation_run_id
@@ -90,6 +117,18 @@ reconciliation_runs = Table(
     UniqueConstraint(
         "tenant_id", "id",
         name="uq_reconciliation_runs_tenant_id",
+    ),
+    # Target for the composite FK from run_expected_evaluations that
+    # enforces ruleset_version equality.
+    UniqueConstraint(
+        "tenant_id", "id", "ruleset_version",
+        name="uq_reconciliation_runs_tenant_id_ruleset",
+    ),
+    # Target for the composite FK from classification_decisions that
+    # enforces decided_at == input_cutoff and ruleset_version equality.
+    UniqueConstraint(
+        "tenant_id", "id", "input_cutoff", "ruleset_version",
+        name="uq_reconciliation_runs_tenant_id_cutoff_ruleset",
     ),
     Index("ix_reconciliation_runs_tenant_started", "tenant_id", "started_at"),
 )
@@ -186,6 +225,11 @@ observations = Table(
     # Nullable: an observation may stand outside a formal reconciliation
     # run (webhook-driven event intake in a later increment).
     Column("reconciliation_run_id", UUID(as_uuid=True), nullable=True),
+    # Phase 2 Increment 2a (ADR 0006): source snapshot hash. Nullable at
+    # the DB layer; write helper enforces NOT NULL for observations with
+    # a reconciliation_run_id and verifies the hash matches the run's
+    # recorded value for that source.
+    Column("source_snapshot_sha256", CHAR(64), nullable=True),
     # Composite FK enforces same-tenant linkage at the DB layer.
     # `tenant_id` here must match `tenant_id` on the referenced run.
     # PostgreSQL 16 column-specific SET NULL keeps the non-nullable tenant_id
@@ -196,6 +240,13 @@ observations = Table(
         ondelete="SET NULL (reconciliation_run_id)",
         name="fk_observations_run_same_tenant",
     ),
+    # Target for the composite observation FKs on concept_evaluations.
+    # Trivially unique because id alone is PK; declared so Postgres will
+    # accept the five-column composite FK on the evaluations side.
+    UniqueConstraint(
+        "id", "tenant_id", "reconciliation_run_id", "opportunity_id", "source",
+        name="uq_observations_run_opp_source",
+    ),
     Index(
         "ix_observations_tenant_opp_observed",
         "tenant_id", "opportunity_id", "observed_at",
@@ -203,5 +254,259 @@ observations = Table(
     Index(
         "ix_observations_run",
         "reconciliation_run_id",
+    ),
+)
+
+
+# -------------------------------------------------------------------
+# Phase 2 Increment 2a: ADR 0006 evidence layer tables
+# -------------------------------------------------------------------
+
+# ruleset_concepts — the authoritative concept set per ruleset version.
+# Seeded by migration 0002 from a hardcoded list. The CI test for the
+# ruleset-to-contract agreement reads this at pytest time.
+ruleset_concepts = Table(
+    "ruleset_concepts",
+    metadata,
+    Column("ruleset_version", String(64), nullable=False),
+    Column("concept", String(64), nullable=False),
+    PrimaryKeyConstraint(
+        "ruleset_version", "concept",
+        name="pk_ruleset_concepts",
+    ),
+)
+
+
+# run_input_manifest — the scope of a run. Written in Transaction A
+# before any concept is evaluated. One row per in-scope opportunity_id.
+run_input_manifest = Table(
+    "run_input_manifest",
+    metadata,
+    Column("tenant_id", String(64), nullable=False),
+    Column("reconciliation_run_id", UUID(as_uuid=True), nullable=False),
+    Column("opportunity_id", String(64), nullable=False),
+    Column("present_in_salesforce", Boolean, nullable=False),
+    Column("present_in_mission_control", Boolean, nullable=False),
+    PrimaryKeyConstraint(
+        "tenant_id", "reconciliation_run_id", "opportunity_id",
+        name="pk_run_input_manifest",
+    ),
+    CheckConstraint(
+        "present_in_salesforce OR present_in_mission_control",
+        name="ck_run_input_manifest_one_side_present",
+    ),
+    ForeignKeyConstraint(
+        ["tenant_id", "reconciliation_run_id"],
+        ["reconciliation_runs.tenant_id", "reconciliation_runs.id"],
+        name="fk_run_input_manifest_run",
+    ),
+    Index(
+        "ix_run_input_manifest_run",
+        "tenant_id", "reconciliation_run_id",
+    ),
+)
+
+
+# run_expected_evaluations — the Cartesian product of manifest and
+# ruleset_concepts for the run's ruleset_version. concept_evaluations
+# FKs into this table, so an evaluation for an unexpected (opportunity,
+# concept) is a DB-level IntegrityError. Carries ruleset_version as an
+# explicit column (revision-5 PostgreSQL fix) with composite FKs that
+# match that column on both the run and the ruleset_concepts side.
+run_expected_evaluations = Table(
+    "run_expected_evaluations",
+    metadata,
+    Column("tenant_id", String(64), nullable=False),
+    Column("reconciliation_run_id", UUID(as_uuid=True), nullable=False),
+    Column("opportunity_id", String(64), nullable=False),
+    Column("concept", String(64), nullable=False),
+    Column("ruleset_version", String(64), nullable=False),
+    PrimaryKeyConstraint(
+        "tenant_id", "reconciliation_run_id", "opportunity_id", "concept",
+        name="pk_run_expected_evaluations",
+    ),
+    ForeignKeyConstraint(
+        ["tenant_id", "reconciliation_run_id", "opportunity_id"],
+        [
+            "run_input_manifest.tenant_id",
+            "run_input_manifest.reconciliation_run_id",
+            "run_input_manifest.opportunity_id",
+        ],
+        name="fk_run_expected_eval_manifest",
+    ),
+    ForeignKeyConstraint(
+        ["tenant_id", "reconciliation_run_id", "ruleset_version"],
+        [
+            "reconciliation_runs.tenant_id",
+            "reconciliation_runs.id",
+            "reconciliation_runs.ruleset_version",
+        ],
+        name="fk_run_expected_eval_run_ruleset",
+    ),
+    ForeignKeyConstraint(
+        ["ruleset_version", "concept"],
+        ["ruleset_concepts.ruleset_version", "ruleset_concepts.concept"],
+        name="fk_run_expected_eval_ruleset_concept",
+    ),
+    Index(
+        "ix_run_expected_evaluations_run",
+        "tenant_id", "reconciliation_run_id",
+    ),
+)
+
+
+# concept_evaluations — the complete evaluation matrix for a run.
+# The two source discriminator columns are GENERATED ALWAYS AS (...)
+# STORED so the composite observation FKs have a real column to match
+# on. Under MATCH SIMPLE, when an observation_id is NULL the FK is not
+# checked, which is the Postgres-idiomatic "optional reference with
+# identity enforcement when present" the reviewer asked for.
+concept_evaluations = Table(
+    "concept_evaluations",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column("tenant_id", String(64), nullable=False),
+    Column("reconciliation_run_id", UUID(as_uuid=True), nullable=False),
+    Column("opportunity_id", String(64), nullable=False),
+    Column("concept", String(64), nullable=False),
+    Column("outcome", String(32), nullable=False),
+    Column("sf_observation_id", UUID(as_uuid=True), nullable=True),
+    Column("mc_observation_id", UUID(as_uuid=True), nullable=True),
+    Column(
+        "sf_observation_source",
+        String(32),
+        Computed("'salesforce'", persisted=True),
+    ),
+    Column(
+        "mc_observation_source",
+        String(32),
+        Computed("'mission_control'", persisted=True),
+    ),
+    Column("detail", JSONB, nullable=False, server_default="{}"),
+    Column("evaluated_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint(
+        "outcome IN ("
+        "'MATCH', 'MISMATCH', 'INSUFFICIENT_EVIDENCE', "
+        "'NOT_EVALUATED', 'BOTH_PRESENT', 'ONE_SIDE'"
+        ")",
+        name="ck_concept_evaluations_outcome",
+    ),
+    UniqueConstraint(
+        "tenant_id", "reconciliation_run_id", "opportunity_id", "concept",
+        name="uq_concept_evaluations_scope",
+    ),
+    ForeignKeyConstraint(
+        ["tenant_id", "reconciliation_run_id", "opportunity_id", "concept"],
+        [
+            "run_expected_evaluations.tenant_id",
+            "run_expected_evaluations.reconciliation_run_id",
+            "run_expected_evaluations.opportunity_id",
+            "run_expected_evaluations.concept",
+        ],
+        name="fk_concept_evaluations_expected",
+    ),
+    ForeignKeyConstraint(
+        [
+            "sf_observation_id",
+            "tenant_id",
+            "reconciliation_run_id",
+            "opportunity_id",
+            "sf_observation_source",
+        ],
+        [
+            "observations.id",
+            "observations.tenant_id",
+            "observations.reconciliation_run_id",
+            "observations.opportunity_id",
+            "observations.source",
+        ],
+        name="fk_concept_evaluations_sf_observation",
+    ),
+    ForeignKeyConstraint(
+        [
+            "mc_observation_id",
+            "tenant_id",
+            "reconciliation_run_id",
+            "opportunity_id",
+            "mc_observation_source",
+        ],
+        [
+            "observations.id",
+            "observations.tenant_id",
+            "observations.reconciliation_run_id",
+            "observations.opportunity_id",
+            "observations.source",
+        ],
+        name="fk_concept_evaluations_mc_observation",
+    ),
+    Index(
+        "ix_concept_evaluations_opp_concept",
+        "tenant_id", "opportunity_id", "concept", "evaluated_at",
+    ),
+)
+
+
+# classification_decisions — the classified interpretation of a MISMATCH
+# or ONE_SIDE evaluation. FKs to the evaluation that backs it, and to
+# the run via a composite FK that enforces decided_at == input_cutoff
+# and ruleset_version equality.
+classification_decisions = Table(
+    "classification_decisions",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column("tenant_id", String(64), nullable=False),
+    Column("reconciliation_run_id", UUID(as_uuid=True), nullable=False),
+    Column("opportunity_id", String(64), nullable=False),
+    Column("concept", String(64), nullable=True),
+    Column("evaluation_id", UUID(as_uuid=True), nullable=False),
+    Column("decided_at", DateTime(timezone=True), nullable=False),
+    Column("ruleset_version", String(64), nullable=False),
+    Column("incident_key", String(256), nullable=False),
+    Column("missing_from", String(32), nullable=True),
+    Column("bucket", String(32), nullable=False),
+    Column("action", String(32), nullable=False),
+    Column("rule_applied", String(32), nullable=True),
+    Column("root_cause", String(64), nullable=True),
+    Column("values", JSONB, nullable=False, server_default="{}"),
+    Column("reason", Text, nullable=True),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint(
+        "bucket IN ("
+        "'owned_field', 'shared_field', 'contract_gap', "
+        "'missing_record', 'below_threshold'"
+        ")",
+        name="ck_classification_decisions_bucket",
+    ),
+    CheckConstraint(
+        "action IN ('auto_correct', 'flag', 'hold')",
+        name="ck_classification_decisions_action",
+    ),
+    CheckConstraint(
+        "missing_from IS NULL OR missing_from IN "
+        "('salesforce', 'mission_control')",
+        name="ck_classification_decisions_missing_from",
+    ),
+    UniqueConstraint(
+        "tenant_id", "reconciliation_run_id", "incident_key",
+        name="uq_classification_decisions_run_incident",
+    ),
+    ForeignKeyConstraint(
+        ["tenant_id", "reconciliation_run_id", "decided_at", "ruleset_version"],
+        [
+            "reconciliation_runs.tenant_id",
+            "reconciliation_runs.id",
+            "reconciliation_runs.input_cutoff",
+            "reconciliation_runs.ruleset_version",
+        ],
+        name="fk_classification_decisions_run_time_ruleset",
+    ),
+    ForeignKeyConstraint(
+        ["evaluation_id"],
+        ["concept_evaluations.id"],
+        name="fk_classification_decisions_evaluation",
+    ),
+    Index(
+        "ix_classification_decisions_incident",
+        "tenant_id", "incident_key", "decided_at",
     ),
 )
