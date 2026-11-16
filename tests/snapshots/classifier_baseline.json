@@ -47,6 +47,7 @@
     "concept": null,
     "likely_source": "Salesforce opportunity approved but Mission Control project not yet opened.",
     "mc_value": null,
+    "missing_from": "mission_control",
     "opportunity_id": "OPP-012",
     "reason": "Record present in salesforce only; missing from mission_control.",
     "root_cause_category": "workflow_gap",
