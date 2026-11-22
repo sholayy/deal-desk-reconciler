@@ -6,7 +6,7 @@ A reconciliation engine for two operational systems that do not sync. Instead of
 
 The engine proposes corrections. It does not apply them. The write-back layer exists in design but not in code.
 
-[→ Live dashboard](./output/dashboard.html) · produced by one run against the pinned mock data in `/data/`.
+[→ Live dashboard](https://raw.githack.com/sholayy/revenue-systems-reconciler/main/output/dashboard.html) · produced by one run against the pinned mock data in `/data/`. (Rendered through raw.githack.com because GitHub serves raw `.html` as source, not as a live page.)
 
 ## The problem
 
@@ -15,6 +15,10 @@ Revenue Operations sits between a commercial system (Salesforce) and a delivery 
 Most scripted approaches fail for a specific reason. Scripts that silently fix disagreements create untraceable corrections that erode trust. Scripts that flag everything produce alert fatigue and get ignored. The real problem is not comparing records. It is deciding what the engine should decide on its own, surfacing the rest in a way humans will actually act on, and measuring whether each class of problem actually goes away over time.
 
 ## How it works
+
+The whole flow at a glance. Solid boxes are built and running on `main`; dashed boxes are designed in ADR 0006 and not yet merged.
+
+![System flow map](docs/flowmap.png)
 
 ### Operating model
 
