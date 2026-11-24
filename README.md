@@ -16,7 +16,7 @@ Most scripted approaches fail for a specific reason. Scripts that silently fix d
 
 ## How it works
 
-The whole flow at a glance. Solid boxes are built and running on `main`; dashed boxes are designed in ADR 0006 and not yet merged.
+The whole flow at a glance. Blue boxes are built and automated; amber boxes are built but routed to a person; grey dashed boxes are designed in ADR 0006, not yet on `main`. Inputs are CSV snapshots, not live integrations. The shared-field recency rule has known limits for financial fields (see Known limitations).
 
 ![System flow map](docs/flowmap.png)
 
@@ -68,7 +68,7 @@ The classifier assigns `auto_correct` as a decision based on the SOP. Writing th
 
 ### The engine refuses to auto-create missing records
 
-Opening a NetSuite record implies committing delivery resources and a start date. That is a human decision, not a data decision. The engine flags; humans act.
+Opening a NetSuite record implies committing delivery resources and a start date. That is a human decision, not a data decision. The engine flags; humans act. Opening a record on approval is a separate, authorized handoff workflow, not a reconciler action. See Upstream intake controls.
 
 ### The SOP lives in two files, for two audiences
 
@@ -136,7 +136,7 @@ The engine handles downstream drift. A complete solution closes the upstream gap
 
 | Recurring problem | Permanent corrective action | Success measure |
 | --- | --- | --- |
-| Missing NetSuite records (`workflow_gap`) | Automated handoff trigger opening the NetSuite project when commercial approval flips to Approved | % of approved deals with a confirmed delivery record within SLA |
+| Missing NetSuite records (`workflow_gap`) | A separate, authorized handoff workflow (not the reconciler) that opens the NetSuite project when commercial approval flips to Approved | % of approved deals with a confirmed delivery record within SLA |
 | Inconsistent contract values (`sync_lag_or_process_gap`) | Controlled contract versioning with effective dates and an authoritative commercial source | Contract-value mismatch rate across the open-opportunity population |
 | Unacknowledged handoffs | Explicit acknowledgment workflow with an acknowledgment SLA (see Process-design opportunities below) | % of handoffs acknowledged within SLA |
 | Missing required information at submission (`ownership_or_sync_gap`) | Required-field validation rules on the Opportunity object for the four SOP-governed fields | First-pass handoff acceptance rate |
