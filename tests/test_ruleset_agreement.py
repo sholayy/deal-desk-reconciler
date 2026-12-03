@@ -20,7 +20,7 @@ import yaml
 from sqlalchemy import select
 
 import rules
-from db.models import ruleset_concepts
+from db.models import reconciliation_runs, ruleset_concepts
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -61,3 +61,16 @@ def test_seeded_rows_match_contract(db_session):
         )
     ).scalars().all()
     assert set(seeded) == set(_contract_concepts())
+
+
+def test_lifecycle_policy_version_matches_run_default():
+    """The SOP's lifecycle version equals the run column's default, so bumping
+    one without the other fails loudly (ADR 0006: runs record their version)."""
+    policy = yaml.safe_load(_CONTRACT.read_text())["incident_lifecycle"]
+    run_default = int(
+        str(reconciliation_runs.c.lifecycle_policy_version.server_default.arg)
+    )
+    assert policy["version"] == run_default
+    assert isinstance(policy["sustained_clean_threshold"], int)
+    assert policy["sustained_clean_threshold"] >= 1
+    assert policy["monitoring_no_evidence"] in {"pause", "reset"}

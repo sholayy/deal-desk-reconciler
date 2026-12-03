@@ -98,6 +98,23 @@ contract_gaps:
       commercial side has pushed the handoff; NetSuite indicates the
       delivery team has acknowledged receipt. The SOP has not decided whether
       these should be mirrored or kept separate. Flag until resolved.
+
+# -------------------------------------------------------------------
+# Incident lifecycle policy: how episodes close and stay closed.
+# Each run records the version it was projected under, so changing a
+# threshold restates derived history rather than silently rewriting it
+# (ADR 0006). The version here must match the run default in the schema.
+# -------------------------------------------------------------------
+
+incident_lifecycle:
+  version: 1
+  sustained_clean_threshold: 3
+  # Consecutive qualifying clean evaluations (MATCH, or BOTH_PRESENT for
+  # record presence) after closure before an incident counts as sustained.
+  monitoring_no_evidence: pause
+  # A run with no evidence for the incident's concept pauses the count; it
+  # does not reset it. "reset" would restart monitoring on every quiet run.
+
 # -------------------------------------------------------------------
 # Simulated run time — for demo/testing reproducibility
 # -------------------------------------------------------------------
