@@ -39,12 +39,89 @@ Public surface:
       if no such resolution exists. This is the chronology rule that
       prevents the engine from claiming a fix failed when the resolution
       post-dates the observation that supposedly recurred.
+
+Public surface added for ADR 0006 / Phase 2 Increment 2a:
+
+  canonicalize_opportunity_id(opp_id)
+      Normalizes the current synthetic 'OPP-<digits>' format and rejects
+      anything else. Future home of the 18-character Salesforce canonical
+      algorithm.
+
+  canonical_incident_key(entry)
+      Serializes an incident identity to the pipe-separated string the
+      DB stores as the key for classification_decisions and incidents.
+
+  projection_incident_id(tenant_id, incident_key_str, episode_number)
+      Deterministic UUIDv5 for a projection row, so rebuilds produce
+      identical IDs.
+
+  ruleset_concepts(contract)
+      The authoritative set of concepts a run under this ruleset
+      evaluates. Matched against the migration's seeded ruleset_concepts.
+
+  compute_manifest(sf_df, ns_df)
+      Builds the run_input_manifest row list from two parsed snapshots.
+      Rejects duplicate opportunity_ids within a snapshot.
+
+  evaluate_concepts(joined, contract, mapping, run_timestamp)
+      Emits one evaluation per (opportunity_id, concept) pair for every
+      concept in the ruleset, including NOT_EVALUATED for policy-excluded
+      concepts and INSUFFICIENT_EVIDENCE for null-side comparisons. This
+      is what Transaction B writes to concept_evaluations.
 """
 
 from datetime import timezone
+import re
+import unicodedata
+from uuid import UUID, uuid5
 
 import pandas as pd
 from dateutil import parser as date_parser
+
+
+# -------------------------------------------------------------------
+# Identity and canonicalization
+# -------------------------------------------------------------------
+
+# Fixed namespace for UUIDv5 incident identities. Changing this namespace
+# churns every projection row, so it is pinned. The value was generated
+# once for this project and never regenerated.
+INCIDENT_NAMESPACE = UUID("8f1e2d3c-4b5a-6798-a9b0-c1d2e3f4a5b6")
+
+# Accepted forms for the `missing_from` field on missing_record entries.
+# ADR 0006 requires these exact literals; the serializer rejects others.
+_ALLOWED_MISSING_FROM = ("salesforce", "netsuite")
+
+# Current synthetic opportunity_id format: 'OPP-' followed by digits.
+# Case on the 'OPP' prefix is normalized to upper; digits preserved verbatim
+# (so OPP-001 and OPP-1 remain distinct). When real Salesforce data lands,
+# this function gains the 18-character canonicalization algorithm and
+# rejects 15-character inputs rather than lowercasing them.
+_OPPORTUNITY_ID_PATTERN = re.compile(r"^OPP-(\d+)$", re.IGNORECASE)
+
+
+def canonicalize_opportunity_id(opp_id):
+    """Normalize an opportunity_id to its canonical string form.
+
+    Rule for the current synthetic dataset: match ^OPP-<digits>$, uppercase
+    the OPP prefix, return "OPP-<digits>". Reject any other format with
+    ValueError rather than coercing. ADR 0006 explicitly rejects blind
+    lowercasing because Salesforce 15-character IDs are case-sensitive;
+    this function is where the real 18-char canonicalization will land
+    when SF data is wired.
+    """
+    if not isinstance(opp_id, str):
+        raise ValueError(
+            "opportunity_id must be a str, got "
+            f"{type(opp_id).__name__}"
+        )
+    match = _OPPORTUNITY_ID_PATTERN.match(opp_id)
+    if match is None:
+        raise ValueError(
+            "opportunity_id does not match the expected format "
+            f"OPP-<digits>: {opp_id!r}"
+        )
+    return f"OPP-{match.group(1)}"
 
 
 # -------------------------------------------------------------------
@@ -175,6 +252,7 @@ def classify_discrepancies(joined, contract, mapping, run_timestamp):
                         "rule_applied": "none",
                         "action": "hold",
                         "winning_system": None,
+                        "missing_from": missing_from,
                         "reason": (
                             f"Record present in {present_in} only "
                             f"({age_hours:.1f}h old); below {missing_record_threshold}h "
@@ -194,6 +272,7 @@ def classify_discrepancies(joined, contract, mapping, run_timestamp):
                 "rule_applied": "none",
                 "action": "flag",
                 "winning_system": None,
+                "missing_from": missing_from,
                 "reason": f"Record present in {present_in} only; missing from {missing_from}.",
             })
             continue
@@ -316,6 +395,14 @@ def incident_key(entry):
     A missing record held for stabilization is the same underlying issue as a
     missing record later escalated, not a new/closed pair. Other held field
     discrepancies retain their original identity via concept.
+
+    Returned as a 3-tuple `(opportunity_id, concept, normalized_bucket)` to
+    preserve the Phase 1 weekly-rollup call sites in reconcile.py. The
+    persisted canonical form, which includes `missing_from` for missing_record
+    entries, is produced by `canonical_incident_key` for the Phase 2 evidence
+    layer. This split is deliberate: the Phase 1 rollup is scheduled for
+    replacement by the Phase 2 lifecycle projection, so churning its call
+    sites now is throwaway work.
     """
     bucket = entry.get("bucket")
     concept = entry.get("concept")
@@ -324,6 +411,83 @@ def incident_key(entry):
     elif bucket in ("owned_field", "shared_field"):
         bucket = "field_discrepancy"
     return (entry.get("opportunity_id"), concept, bucket)
+
+
+def canonical_incident_key(entry):
+    """Serialize an incident identity to the canonical string the DB stores.
+
+    Format: "{canonical_opportunity_id}|{normalized_bucket}|{subject}".
+    `subject` is the concept for field_discrepancy and contract_gap, or
+    "missing_from:<system>" for missing_record. The string is Unicode
+    NFC-normalized. opportunity_id has passed canonicalize_opportunity_id.
+
+    `missing_from` is read directly from the entry dict (the classifier
+    sets it on missing_record and below_threshold-missing entries). For
+    missing_record incidents, missing_from must be 'salesforce' or
+    'netsuite' or the serializer raises.
+
+    ADR 0006 requires every evaluation, decision, and projection row that
+    identifies an incident to agree on this string. The pipe separator is
+    forbidden in opportunity_id (the canonicalizer rejects it) and in
+    every bucket and concept name (closed vocabularies). A belt-and-braces
+    check raises if a segment somehow contains a pipe, so corruption is
+    noisy rather than silent.
+    """
+    opp_id, concept, bucket = incident_key(entry)
+    canonical_opp = canonicalize_opportunity_id(opp_id)
+    if bucket == "missing_record":
+        missing_from = entry.get("missing_from")
+        if missing_from not in _ALLOWED_MISSING_FROM:
+            raise ValueError(
+                "missing_record incident_key requires missing_from in "
+                f"{_ALLOWED_MISSING_FROM}, got {missing_from!r}"
+            )
+        subject = f"missing_from:{missing_from}"
+    elif bucket in ("field_discrepancy", "contract_gap"):
+        if not isinstance(concept, str) or not concept:
+            raise ValueError(
+                f"{bucket} incident_key requires a non-empty str concept, "
+                f"got {concept!r}"
+            )
+        subject = concept
+    else:
+        raise ValueError(f"Unknown normalized bucket for incident_key: {bucket!r}")
+    for segment_name, segment in (
+        ("opportunity_id", canonical_opp),
+        ("bucket", bucket),
+        ("subject", subject),
+    ):
+        if "|" in segment:
+            raise ValueError(
+                f"Segment {segment_name!r} contains the pipe separator; "
+                f"identity would be corrupted: {segment!r}"
+            )
+    return unicodedata.normalize("NFC", f"{canonical_opp}|{bucket}|{subject}")
+
+
+def projection_incident_id(tenant_id, incident_key_str, episode_number):
+    """Return the deterministic UUIDv5 for a projection row.
+
+    Composed from `(tenant_id, incident_key_str, episode_number)` under
+    the project's INCIDENT_NAMESPACE. Rebuilds from the same evidence
+    yield identical IDs; this is what ADR 0006 invariant 15 requires.
+    Changing INCIDENT_NAMESPACE churns every row and is pinned.
+    """
+    if not isinstance(tenant_id, str) or not tenant_id:
+        raise ValueError(
+            f"tenant_id must be a non-empty str, got {tenant_id!r}"
+        )
+    if not isinstance(incident_key_str, str) or not incident_key_str:
+        raise ValueError(
+            "incident_key_str must be a non-empty str, got "
+            f"{incident_key_str!r}"
+        )
+    if not isinstance(episode_number, int) or episode_number < 1:
+        raise ValueError(
+            f"episode_number must be a positive int, got {episode_number!r}"
+        )
+    name = f"{tenant_id}|{incident_key_str}|{episode_number}"
+    return uuid5(INCIDENT_NAMESPACE, name)
 
 
 def latest_prior_resolution(entries, observation_timestamp):
@@ -346,3 +510,319 @@ def latest_prior_resolution(entries, observation_timestamp):
         if fixed_at and original_at and original_at <= fixed_at < observed_at:
             eligible.append((fixed_at, resolution))
     return max(eligible, key=lambda item: item[0])[1] if eligible else None
+
+
+# -------------------------------------------------------------------
+# Evidence-layer pure functions (ADR 0006, Increment 2a)
+# -------------------------------------------------------------------
+
+# Outcome vocabulary for concept_evaluations. The DB has a matching CHECK.
+EVALUATION_OUTCOMES = (
+    "MATCH",
+    "MISMATCH",
+    "INSUFFICIENT_EVIDENCE",
+    "NOT_EVALUATED",
+    "BOTH_PRESENT",
+    "ONE_SIDE",
+)
+
+# The pseudo-concept covering record-presence evaluation.
+RECORD_PRESENCE_CONCEPT = "record_presence"
+
+
+def ruleset_concepts(contract):
+    """Return the complete set of concepts a run under this ruleset evaluates.
+
+    The set is all field concepts (including policy-excluded ones, which
+    produce NOT_EVALUATED), plus the record_presence pseudo-concept, plus
+    every contract-gap name. Order is stable (fields first in contract
+    order, then contract gaps in contract order, then record_presence) so
+    tests can assert exact sequences.
+
+    This is the authoritative Python view of what the `ruleset_concepts`
+    table must hold for the matching ruleset_version. The CI test for
+    invariant 18 asserts the migration's seed equals this function's
+    output for version 1.
+    """
+    concepts = list(contract.get("fields", {}).keys())
+    concepts += list(contract.get("contract_gaps", {}).keys())
+    concepts.append(RECORD_PRESENCE_CONCEPT)
+    return concepts
+
+
+def compute_manifest(sf_df, ns_df):
+    """Return the run_input_manifest row list for a pair of input snapshots.
+
+    One row per opportunity_id that appears in either snapshot, with
+    booleans for which sides are present. `opportunity_id` on each row is
+    the canonical form; duplicates within a snapshot are rejected.
+
+    The caller (Transaction A) is responsible for having already computed
+    the SHA-256 of the raw input bytes before parsing. This function is
+    the derived-from-parsed-rows half of Transaction A.
+    """
+    def _collect(df, source):
+        if "opportunity_id" not in df.columns:
+            raise ValueError(
+                f"{source} snapshot missing opportunity_id column"
+            )
+        seen = set()
+        for raw in df["opportunity_id"]:
+            canonical = canonicalize_opportunity_id(raw)
+            if canonical in seen:
+                raise ValueError(
+                    f"{source} snapshot contains duplicate "
+                    f"opportunity_id {canonical!r}"
+                )
+            seen.add(canonical)
+        return seen
+
+    sf_present = _collect(sf_df, "salesforce")
+    ns_present = _collect(ns_df, "netsuite")
+    all_ids = sorted(sf_present | ns_present)
+    return [
+        {
+            "opportunity_id": opp_id,
+            "present_in_salesforce": opp_id in sf_present,
+            "present_in_netsuite": opp_id in ns_present,
+        }
+        for opp_id in all_ids
+    ]
+
+
+def evaluate_concepts(joined, contract, mapping, run_timestamp):
+    """Emit a complete evaluation matrix for a reconciliation run.
+
+    Returns one dict per `(opportunity_id, concept)` pair with:
+
+      opportunity_id: canonical form
+      concept:        a field concept, a contract-gap name, or
+                      RECORD_PRESENCE_CONCEPT
+      outcome:        one of EVALUATION_OUTCOMES, per ADR 0006
+      sf_value:       the Salesforce value where applicable (None otherwise)
+      ns_value:       the NetSuite value where applicable
+      detail:         structured JSON-friendly detail for the evaluation
+
+    Semantics follow ADR 0006's evaluation contract exactly:
+
+      MATCH                   both sides present, comparable, equal
+      MISMATCH                both sides present, comparable, different
+      INSUFFICIENT_EVIDENCE   any required value null or unparseable, OR
+                              opportunity structurally absent from one side
+      NOT_EVALUATED           concept policy-excluded (salesforce_only /
+                              netsuite_only). Produced even when the
+                              two sides happen to have equal values, so a
+                              coincidence can never close an incident.
+      BOTH_PRESENT            record_presence pseudo-concept, manifest both
+      ONE_SIDE                record_presence pseudo-concept, manifest one
+
+    This function is pure: no I/O, no globals, and `run_timestamp` is
+    threaded through for consistency with `classify_discrepancies`. The
+    returned list is sorted by (opportunity_id, concept order from
+    ruleset_concepts) so tests can assert exact sequences.
+    """
+    all_concepts = ruleset_concepts(contract)
+    out = []
+    for _, row in joined.iterrows():
+        opp_id_raw = row["opportunity_id"]
+        opp_id = canonicalize_opportunity_id(opp_id_raw)
+        presence = row["presence"]
+
+        for concept in all_concepts:
+            if concept == RECORD_PRESENCE_CONCEPT:
+                out.append(
+                    _record_presence_evaluation(opp_id, presence)
+                )
+                continue
+
+            field_rule = contract.get("fields", {}).get(concept)
+            if field_rule is not None:
+                out.append(
+                    _field_evaluation(opp_id, concept, field_rule, row, presence)
+                )
+                continue
+
+            gap_fields = contract.get("contract_gaps", {}).get(concept)
+            if gap_fields is not None:
+                out.append(
+                    _contract_gap_evaluation(opp_id, concept, gap_fields, row, presence)
+                )
+                continue
+
+            raise ValueError(
+                f"Concept {concept!r} is in ruleset_concepts() but has no "
+                f"definition in contract['fields'] or contract['contract_gaps']"
+            )
+    return out
+
+
+def _record_presence_evaluation(opp_id, presence):
+    if presence == "both":
+        return {
+            "opportunity_id": opp_id,
+            "concept": RECORD_PRESENCE_CONCEPT,
+            "outcome": "BOTH_PRESENT",
+            "sf_value": None,
+            "ns_value": None,
+            "detail": {
+                "present_in_salesforce": True,
+                "present_in_netsuite": True,
+            },
+        }
+    if presence == "salesforce_only":
+        return {
+            "opportunity_id": opp_id,
+            "concept": RECORD_PRESENCE_CONCEPT,
+            "outcome": "ONE_SIDE",
+            "sf_value": None,
+            "ns_value": None,
+            "detail": {
+                "present_in_salesforce": True,
+                "present_in_netsuite": False,
+                "missing_from": "netsuite",
+            },
+        }
+    if presence == "netsuite_only":
+        return {
+            "opportunity_id": opp_id,
+            "concept": RECORD_PRESENCE_CONCEPT,
+            "outcome": "ONE_SIDE",
+            "sf_value": None,
+            "ns_value": None,
+            "detail": {
+                "present_in_salesforce": False,
+                "present_in_netsuite": True,
+                "missing_from": "salesforce",
+            },
+        }
+    raise ValueError(
+        f"Unexpected presence value {presence!r} for {opp_id}; expected "
+        f"'both', 'salesforce_only', or 'netsuite_only'."
+    )
+
+
+def _field_evaluation(opp_id, concept, field_rule, row, presence):
+    # Policy exclusion wins even when the two sides happen to share a value,
+    # because the comparison does not apply. This is ADR 0006 invariant 29.
+    if field_rule.get("salesforce_only") or field_rule.get("netsuite_only"):
+        scope = "salesforce_only" if field_rule.get("salesforce_only") else "netsuite_only"
+        return {
+            "opportunity_id": opp_id,
+            "concept": concept,
+            "outcome": "NOT_EVALUATED",
+            "sf_value": None,
+            "ns_value": None,
+            "detail": {"reason": "policy_excluded", "scope": scope},
+        }
+
+    if presence != "both":
+        return {
+            "opportunity_id": opp_id,
+            "concept": concept,
+            "outcome": "INSUFFICIENT_EVIDENCE",
+            "sf_value": None,
+            "ns_value": None,
+            "detail": {
+                "reason": "opportunity_absent_from_one_system",
+                "presence": presence,
+            },
+        }
+
+    sf_val = row.get(f"{concept}_sf")
+    ns_val = row.get(f"{concept}_ns")
+    sf_null = _is_null(sf_val)
+    ns_null = _is_null(ns_val)
+    if sf_null or ns_null:
+        return {
+            "opportunity_id": opp_id,
+            "concept": concept,
+            "outcome": "INSUFFICIENT_EVIDENCE",
+            "sf_value": None if sf_null else sf_val,
+            "ns_value": None if ns_null else ns_val,
+            "detail": {
+                "reason": "null_value",
+                "sf_null": sf_null,
+                "ns_null": ns_null,
+            },
+        }
+
+    if sf_val == ns_val:
+        return {
+            "opportunity_id": opp_id,
+            "concept": concept,
+            "outcome": "MATCH",
+            "sf_value": sf_val,
+            "ns_value": ns_val,
+            "detail": {"rule": field_rule.get("rule")},
+        }
+
+    return {
+        "opportunity_id": opp_id,
+        "concept": concept,
+        "outcome": "MISMATCH",
+        "sf_value": sf_val,
+        "ns_value": ns_val,
+        "detail": {"rule": field_rule.get("rule")},
+    }
+
+
+def _contract_gap_evaluation(opp_id, gap_name, gap_fields, row, presence):
+    if presence != "both":
+        return {
+            "opportunity_id": opp_id,
+            "concept": gap_name,
+            "outcome": "INSUFFICIENT_EVIDENCE",
+            "sf_value": None,
+            "ns_value": None,
+            "detail": {
+                "reason": "opportunity_absent_from_one_system",
+                "presence": presence,
+            },
+        }
+
+    sf_val = row.get(f"{gap_name}_sf")
+    ns_val = row.get(f"{gap_name}_ns")
+    sf_null = _is_null(sf_val)
+    ns_null = _is_null(ns_val)
+    if sf_null or ns_null:
+        return {
+            "opportunity_id": opp_id,
+            "concept": gap_name,
+            "outcome": "INSUFFICIENT_EVIDENCE",
+            "sf_value": None if sf_null else sf_val,
+            "ns_value": None if ns_null else ns_val,
+            "detail": {
+                "reason": "null_value",
+                "sf_null": sf_null,
+                "ns_null": ns_null,
+            },
+        }
+
+    if sf_val == ns_val:
+        return {
+            "opportunity_id": opp_id,
+            "concept": gap_name,
+            "outcome": "MATCH",
+            "sf_value": sf_val,
+            "ns_value": ns_val,
+            "detail": {"reason": gap_fields.get("reason")},
+        }
+
+    return {
+        "opportunity_id": opp_id,
+        "concept": gap_name,
+        "outcome": "MISMATCH",
+        "sf_value": sf_val,
+        "ns_value": ns_val,
+        "detail": {"reason": gap_fields.get("reason")},
+    }
+
+
+def _is_null(value):
+    """pandas-aware null check that works for scalars and pandas missing."""
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False

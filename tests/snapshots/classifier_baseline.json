@@ -47,6 +47,7 @@
     "concept": null,
     "likely_source": "Salesforce opportunity approved but NetSuite project not yet opened.",
     "ns_value": null,
+    "missing_from": "netsuite",
     "opportunity_id": "OPP-012",
     "reason": "Record present in salesforce only; missing from netsuite.",
     "root_cause_category": "workflow_gap",

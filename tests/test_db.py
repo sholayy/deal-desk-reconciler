@@ -310,7 +310,16 @@ def test_migration_downgrade_and_upgrade_round_trip(migration_test_url, monkeypa
     engine = create_engine(migration_test_url)
     try:
         existing_tables = set(inspect(engine).get_table_names())
-        allowed_tables = {"alembic_version", "source_events", "observations", "reconciliation_runs"}
+        allowed_tables = {
+            "alembic_version",
+            # Increment 1 (migration 0001).
+            "source_events", "observations", "reconciliation_runs",
+            # Increment 2a (migration 0002). These are migration-created too,
+            # so a migration DB left at head by a prior round-trip is still a
+            # clean migration DB, not one with stray application tables.
+            "ruleset_concepts", "run_input_manifest", "run_expected_evaluations",
+            "concept_evaluations", "classification_decisions",
+        }
         unexpected = existing_tables - allowed_tables
         assert not unexpected, (
             "Refusing destructive migration test against a DB with other tables: "
@@ -319,7 +328,14 @@ def test_migration_downgrade_and_upgrade_round_trip(migration_test_url, monkeypa
         # Even the dedicated DB must not contain business records when a
         # destructive downgrade is attempted.
         with engine.connect() as conn:
-            for table_name in sorted(existing_tables & {"source_events", "observations", "reconciliation_runs"}):
+            # ruleset_concepts is seeded reference data and is legitimately
+            # non-empty at head, so it stays out of the no-business-rows check.
+            business_tables = {
+                "source_events", "observations", "reconciliation_runs",
+                "run_input_manifest", "run_expected_evaluations",
+                "concept_evaluations", "classification_decisions",
+            }
+            for table_name in sorted(existing_tables & business_tables):
                 count = conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar_one()
                 assert count == 0, (
                     f"Refusing migration downgrade: {table_name} contains {count} rows"
@@ -336,7 +352,11 @@ def test_migration_downgrade_and_upgrade_round_trip(migration_test_url, monkeypa
 
     engine = create_engine(migration_test_url)
     try:
-        assert {"source_events", "observations", "reconciliation_runs"}.issubset(
+        assert {
+            "source_events", "observations", "reconciliation_runs",
+            "ruleset_concepts", "run_input_manifest", "run_expected_evaluations",
+            "concept_evaluations", "classification_decisions",
+        }.issubset(
             set(inspect(engine).get_table_names())
         )
     finally:
