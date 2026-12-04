@@ -8,7 +8,7 @@ It proposes corrections. It never writes to a live system. The metric that matte
 
 ![System flow map](docs/flowmap.png)
 
-Blue is built and automated. Amber is built but routed to a person. Grey dashed is designed (ADR 0006), not built. Inputs are CSV snapshots, not live APIs.
+Blue is built and automated. Amber is built but routed to a person. Grey dashed is not yet wired into the flow above. Inputs are CSV snapshots, not live APIs.
 
 ## How it works
 
@@ -34,13 +34,13 @@ A clean run is positive proof that the two systems agree, not the absence of a f
 
 Four operations stay separate on purpose: detect a discrepancy, establish its cause, authorize a correction, and verify it held. Authorizing a write to a live system is a human decision, so it has no code path. A mismatch proves the records differ, not which one is right.
 
-The schema, migration, and write path are built and tested. The incident-lifecycle projection on top (operator claim, independent verification, sustained correction) is the next increment. See `docs/decisions/0006-incident-lifecycle-and-classification-decisions.md`.
+The schema, migration, write path, and the incident-lifecycle projection on top (operator claim, independent verification, sustained correction) are built and tested. The projection is a rebuildable, deterministic view over the evidence; wiring it into the operational flow and the dashboard is the next increment. See `docs/decisions/0006-incident-lifecycle-and-classification-decisions.md`.
 
 ## Built vs designed
 
-Built: the SOP classifier and chronology rules (`rules.py`), the batch runner (`reconcile.py`), handoff eligibility (`handoff/`), a FastAPI service (`api/`), a seeded synthetic data generator, the PostgreSQL event store and evidence layer (Alembic migrations 0001 and 0002), and the dashboard and weekly rollup. 165 tests, the database ones against PostgreSQL 16.
+Built: the SOP classifier and chronology rules (`rules.py`), the batch runner (`reconcile.py`), handoff eligibility (`handoff/`), a FastAPI service (`api/`), a seeded synthetic data generator, the PostgreSQL event store and evidence layer (Alembic migrations 0001 and 0002), the incident-lifecycle projection (migration 0003, `lifecycle.py`, `db/projection.py`), and the dashboard and weekly rollup. 182 tests, the database ones against PostgreSQL 16.
 
-Designed, not built: the incident-lifecycle projection (ADR 0006), a write-back layer with `proposed → applied → failed` tracking, and an orchestration layer for live webhooks.
+Designed, not built: a write-back layer with `proposed → applied → failed` tracking, and an orchestration layer for live webhooks.
 
 Not in scope: real Salesforce or NetSuite integration, API authentication, and role-based control over who edits the SOP.
 
