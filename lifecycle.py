@@ -43,7 +43,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID, uuid5
 
-from rules import INCIDENT_NAMESPACE, projection_incident_id
+from rules import (
+    INCIDENT_NAMESPACE,
+    canonical_incident_key,
+    projection_incident_id,
+)
 
 
 # Sighting kinds.
@@ -297,3 +301,31 @@ def _apply_verification(v, episodes):
         if ep.resolution_id == v.resolution_id:
             ep.verification_id = v.id
             return
+
+
+def incident_keys_for_evaluation(opportunity_id, concept, *, contract_gap_concepts):
+    """The incident_key(s) a non-detection evaluation pertains to.
+
+    A detection uses the key its decision already stores. A clean or
+    no-evidence evaluation has only (opportunity, concept), so we rebuild
+    the same canonical key the classifier would have assigned. A
+    BOTH_PRESENT on record presence clears both missing-record directions,
+    so it maps to two keys.
+    """
+    if concept == "record_presence":
+        return [
+            canonical_incident_key({
+                "opportunity_id": opportunity_id,
+                "bucket": "missing_record",
+                "missing_from": missing_from,
+            })
+            for missing_from in ("salesforce", "netsuite")
+        ]
+    bucket = "contract_gap" if concept in contract_gap_concepts else "owned_field"
+    return [
+        canonical_incident_key({
+            "opportunity_id": opportunity_id,
+            "concept": concept,
+            "bucket": bucket,
+        })
+    ]
