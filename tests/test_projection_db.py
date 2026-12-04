@@ -13,10 +13,17 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 import yaml
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
-from db.models import incident_occurrences, incidents
+from db.models import (
+    incident_occurrences,
+    incidents,
+    resolution_events,
+    verification_events,
+)
 from db.projection import rebuild_incidents
 from db.writes import (
     insert_classification_decision,
@@ -214,3 +221,23 @@ def test_rebuild_is_idempotent(db_session):
     second = snapshot()
     assert first == second
     assert len(first[0]) == 2  # two episodes: corrected, then recurrence
+
+
+def test_verification_cannot_be_attached_by_the_claimant(db_session):
+    """ADR 0006: independent verification requires a different actor. The
+    database refuses a verifier equal to the claimant."""
+    import uuid
+
+    res_id = uuid.uuid4()
+    db_session.execute(resolution_events.insert().values(
+        id=res_id, tenant_id=TENANT, incident_key=INCIDENT_KEY, actor="alice",
+        resolved_at=_day(1), recorded_at=_day(1),
+    ))
+    db_session.flush()
+    with pytest.raises(IntegrityError):
+        db_session.execute(verification_events.insert().values(
+            id=uuid.uuid4(), tenant_id=TENANT, resolution_event_id=res_id,
+            resolution_actor="alice", actor="alice", verified_at=_day(2),
+            recorded_at=_day(2),
+        ))
+        db_session.flush()
