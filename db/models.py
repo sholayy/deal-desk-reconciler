@@ -510,3 +510,144 @@ classification_decisions = Table(
         "tenant_id", "incident_key", "decided_at",
     ),
 )
+
+
+# -------------------------------------------------------------------
+# Phase 2 Increment 2b (ADR 0006): incident lifecycle
+# -------------------------------------------------------------------
+
+# resolution_events — an operator's claim that an incident was resolved.
+# A durable input event, not derived. The UNIQUE (id, tenant_id, actor)
+# is the target a verification references to prove the claimant's identity.
+resolution_events = Table(
+    "resolution_events",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column("tenant_id", String(64), nullable=False),
+    Column("incident_key", String(256), nullable=False),
+    Column("actor", String(128), nullable=False),
+    Column("resolved_at", DateTime(timezone=True), nullable=False),
+    Column("note", Text, nullable=True),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint(
+        "id", "tenant_id", "actor",
+        name="uq_resolution_events_id_tenant_actor",
+    ),
+    Index(
+        "ix_resolution_events_incident",
+        "tenant_id", "incident_key", "resolved_at",
+    ),
+)
+
+
+# verification_events — an independent confirmation of a resolution, by a
+# DIFFERENT actor. The composite FK proves the carried resolution_actor
+# matches the referenced resolution; the CHECK rejects a verifier equal to
+# the claimant, so a claimant cannot verify their own resolution.
+verification_events = Table(
+    "verification_events",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column("tenant_id", String(64), nullable=False),
+    Column("resolution_event_id", UUID(as_uuid=True), nullable=False),
+    Column("resolution_actor", String(128), nullable=False),
+    Column("actor", String(128), nullable=False),
+    Column("verified_at", DateTime(timezone=True), nullable=False),
+    Column("note", Text, nullable=True),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint(
+        "actor <> resolution_actor",
+        name="ck_verification_events_distinct_actor",
+    ),
+    ForeignKeyConstraint(
+        ["resolution_event_id", "tenant_id", "resolution_actor"],
+        [
+            "resolution_events.id",
+            "resolution_events.tenant_id",
+            "resolution_events.actor",
+        ],
+        name="fk_verification_events_resolution",
+    ),
+    Index(
+        "ix_verification_events_resolution",
+        "tenant_id", "resolution_event_id",
+    ),
+)
+
+
+# incidents — one row per episode. A rebuildable projection: the id is a
+# UUIDv5 over (tenant, incident_key, episode_number) so the same evidence
+# and policy reproduce the same identifiers. Not authoritative evidence.
+incidents = Table(
+    "incidents",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column("tenant_id", String(64), nullable=False),
+    Column("incident_key", String(256), nullable=False),
+    Column("episode_number", Integer, nullable=False),
+    Column("lifecycle_policy_version", Integer, nullable=False),
+    Column("state", String(32), nullable=False),
+    Column("opened_at", DateTime(timezone=True), nullable=False),
+    Column("last_detected_at", DateTime(timezone=True), nullable=False),
+    Column("first_clean_at", DateTime(timezone=True), nullable=True),
+    Column("correction_sustained_at", DateTime(timezone=True), nullable=True),
+    Column("clean_count", Integer, nullable=False, server_default="0"),
+    Column("resolution_event_id", UUID(as_uuid=True), nullable=True),
+    Column(
+        "claim_contradicted", Boolean, nullable=False, server_default="false",
+    ),
+    Column("verification_event_id", UUID(as_uuid=True), nullable=True),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint("episode_number >= 1", name="ck_incidents_episode_number"),
+    CheckConstraint("clean_count >= 0", name="ck_incidents_clean_count_nonneg"),
+    CheckConstraint(
+        "state IN ('open', 'corrected', 'sustained')",
+        name="ck_incidents_state",
+    ),
+    UniqueConstraint(
+        "tenant_id", "incident_key", "episode_number",
+        name="uq_incidents_episode",
+    ),
+    ForeignKeyConstraint(
+        ["resolution_event_id"], ["resolution_events.id"],
+        name="fk_incidents_resolution",
+    ),
+    ForeignKeyConstraint(
+        ["verification_event_id"], ["verification_events.id"],
+        name="fk_incidents_verification",
+    ),
+    Index(
+        "ix_incidents_key",
+        "tenant_id", "incident_key", "episode_number",
+    ),
+)
+
+
+# incident_occurrences — one sighting per classification decision. The
+# UNIQUE on decision_id makes "occurrences linked uniquely to decisions"
+# a database rule, so a decision cannot be double-counted across episodes.
+incident_occurrences = Table(
+    "incident_occurrences",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column("tenant_id", String(64), nullable=False),
+    Column("incident_id", UUID(as_uuid=True), nullable=False),
+    Column("decision_id", UUID(as_uuid=True), nullable=False),
+    Column("detected_at", DateTime(timezone=True), nullable=False),
+    Column("bucket", String(32), nullable=False),
+    Column("action", String(32), nullable=False),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("decision_id", name="uq_incident_occurrences_decision"),
+    ForeignKeyConstraint(
+        ["incident_id"], ["incidents.id"],
+        name="fk_incident_occurrences_incident",
+    ),
+    ForeignKeyConstraint(
+        ["decision_id"], ["classification_decisions.id"],
+        name="fk_incident_occurrences_decision",
+    ),
+    Index(
+        "ix_incident_occurrences_incident",
+        "tenant_id", "incident_id", "detected_at",
+    ),
+)

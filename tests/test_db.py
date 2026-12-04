@@ -319,6 +319,9 @@ def test_migration_downgrade_and_upgrade_round_trip(migration_test_url, monkeypa
             # clean migration DB, not one with stray application tables.
             "ruleset_concepts", "run_input_manifest", "run_expected_evaluations",
             "concept_evaluations", "classification_decisions",
+            # Increment 2b (migration 0003).
+            "resolution_events", "verification_events",
+            "incidents", "incident_occurrences",
         }
         unexpected = existing_tables - allowed_tables
         assert not unexpected, (
@@ -334,6 +337,8 @@ def test_migration_downgrade_and_upgrade_round_trip(migration_test_url, monkeypa
                 "source_events", "observations", "reconciliation_runs",
                 "run_input_manifest", "run_expected_evaluations",
                 "concept_evaluations", "classification_decisions",
+                "resolution_events", "verification_events",
+                "incidents", "incident_occurrences",
             }
             for table_name in sorted(existing_tables & business_tables):
                 count = conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar_one()
@@ -356,6 +361,8 @@ def test_migration_downgrade_and_upgrade_round_trip(migration_test_url, monkeypa
             "source_events", "observations", "reconciliation_runs",
             "ruleset_concepts", "run_input_manifest", "run_expected_evaluations",
             "concept_evaluations", "classification_decisions",
+            "resolution_events", "verification_events",
+            "incidents", "incident_occurrences",
         }.issubset(
             set(inspect(engine).get_table_names())
         )
