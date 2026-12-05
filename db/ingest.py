@@ -22,13 +22,16 @@ Then the caller rebuilds the projection so incidents reflect the new run.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import uuid
 from datetime import datetime, timezone
 
 import pandas as pd
+from sqlalchemy import select
 
 import rules
+from db.models import reconciliation_runs
 from db.projection import rebuild_incidents
 from db.writes import (
     insert_classification_decision,
@@ -99,6 +102,32 @@ def persist_run(
     """
     started_at = started_at or run_timestamp
     now = now or datetime.now(timezone.utc)
+
+    # Idempotency: a completed run's identity is its tenant, input cutoff, the
+    # content hash of each source export, and the ruleset version. Re-running
+    # identical inputs under the same rules is a retry, so return the existing
+    # run instead of writing duplicate evidence. A new cutoff or a changed
+    # ruleset falls through to a fresh run (a genuinely new observation). The
+    # partial unique index from migration 0004 is the concurrency-safe backstop:
+    # a racing second run fails at completion and rolls back whole.
+    sf_hash = hashlib.sha256(salesforce_bytes).hexdigest()
+    ns_hash = (
+        hashlib.sha256(netsuite_bytes).hexdigest()
+        if netsuite_bytes is not None
+        else None
+    )
+    existing = session.execute(
+        select(reconciliation_runs.c.id).where(
+            reconciliation_runs.c.tenant_id == tenant_id,
+            reconciliation_runs.c.status == "completed",
+            reconciliation_runs.c.input_cutoff == run_timestamp,
+            reconciliation_runs.c.ruleset_version == ruleset_version,
+            reconciliation_runs.c.salesforce_input_sha256 == sf_hash,
+            reconciliation_runs.c.netsuite_input_sha256 == ns_hash,
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return existing
 
     # The pure engine does the thinking; we only persist what it returns.
     evaluations = rules.evaluate_concepts(joined, contract, {}, run_timestamp)

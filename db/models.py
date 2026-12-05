@@ -133,6 +133,22 @@ reconciliation_runs = Table(
     Index("ix_reconciliation_runs_tenant_started", "tenant_id", "started_at"),
 )
 
+# Idempotency (Increment 3): at most one COMPLETED run per logical identity —
+# tenant, input cutoff, each source's content hash, and ruleset version. A
+# retry of the same inputs under the same rules collapses to one run; a new
+# cutoff or a changed ruleset is a new observation. Enforced in the database
+# so it holds under concurrency, not just the app-level pre-check.
+Index(
+    "uq_completed_run_identity",
+    reconciliation_runs.c.tenant_id,
+    reconciliation_runs.c.input_cutoff,
+    reconciliation_runs.c.salesforce_input_sha256,
+    reconciliation_runs.c.netsuite_input_sha256,
+    reconciliation_runs.c.ruleset_version,
+    unique=True,
+    postgresql_where=(reconciliation_runs.c.status == "completed"),
+)
+
 
 # -------------------------------------------------------------------
 # source_events — durable, deduplicated external events
