@@ -17,11 +17,17 @@ Design:
     schema evolves, it is updated in api/schemas.py or handoff/schemas.py.
 """
 
+import uuid
+
 import pandas as pd
-from fastapi import FastAPI, status
+from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.responses import JSONResponse
+from sqlalchemy.orm import Session
 
 from config import load_config, normalize_dataframes
+from db import reads
+from db.ingest import DEFAULT_TENANT, run_and_persist
+from db.session import get_session
 from handoff.eligibility import evaluate_eligibility
 from rules import classify_discrepancies as _classify
 
@@ -30,8 +36,11 @@ from api.schemas import (
     EligibilityRequest,
     EligibilityResponse,
     HealthResponse,
+    IncidentDetail,
+    IncidentList,
     ReconcileRequest,
     ReconcileResponse,
+    RunResponse,
 )
 
 
@@ -234,3 +243,80 @@ async def value_error_handler(request, exc: ValueError):
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content={"detail": str(exc), "error_type": "business_rule_violation"},
     )
+
+
+# -------------------------------------------------------------------
+# Runs and incidents (Increment 3) — database-backed
+# -------------------------------------------------------------------
+
+def get_db():
+    """Request-scoped database session. Commits on a clean response, rolls
+    back on any exception, always closes. This is the transaction boundary
+    that makes a triggered run atomic: evidence, completion, and the
+    projection rebuild either all land or none do."""
+    with get_session() as session:
+        yield session
+
+
+@app.post(
+    "/runs",
+    response_model=RunResponse,
+    tags=["reconciliation"],
+    summary="Run reconciliation over the demonstration dataset and persist the evidence.",
+)
+def trigger_run(session: Session = Depends(get_db)) -> RunResponse:
+    """
+    Execute one reconciliation over the bundled demonstration dataset, persist
+    its evidence, and rebuild the incident projection.
+
+    The dataset is fixed. This endpoint takes no input paths, so it cannot be
+    pointed at arbitrary files. It is idempotent: an identical re-run returns
+    the existing run (`created: false`) instead of duplicating evidence. Auth
+    is out of scope for this local demonstration; a public deployment would
+    put this write behind authentication.
+    """
+    summary = run_and_persist(session, tenant_id=DEFAULT_TENANT)
+    return RunResponse(**summary)
+
+
+@app.get(
+    "/incidents",
+    response_model=IncidentList,
+    tags=["incidents"],
+    summary="List incident episodes with filtering and pagination.",
+)
+def list_incidents(
+    incident_key: str | None = Query(
+        default=None, description="Filter to one recurring issue's episodes."
+    ),
+    state: str | None = Query(
+        default=None, description="Filter by lifecycle state: open, corrected, sustained."
+    ),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    session: Session = Depends(get_db),
+) -> IncidentList:
+    """Return persisted incident episodes in deterministic order. This reads
+    the projection; it never re-classifies per request."""
+    page = reads.list_incidents(
+        session, tenant_id=DEFAULT_TENANT, incident_key=incident_key,
+        state=state, limit=limit, offset=offset,
+    )
+    return IncidentList(**page)
+
+
+@app.get(
+    "/incidents/{episode_id}",
+    response_model=IncidentDetail,
+    tags=["incidents"],
+    summary="One incident episode and its full evidence trail.",
+)
+def get_incident(episode_id: uuid.UUID, session: Session = Depends(get_db)) -> IncidentDetail:
+    """Return one episode by UUID with its detections, the operator's
+    resolution claim, and the independent verification. 404 if unknown."""
+    incident = reads.get_incident(
+        session, tenant_id=DEFAULT_TENANT, episode_id=episode_id
+    )
+    if incident is None:
+        raise HTTPException(status_code=404, detail=f"No incident episode {episode_id}.")
+    return IncidentDetail(**incident)

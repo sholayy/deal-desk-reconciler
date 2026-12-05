@@ -92,8 +92,11 @@ def persist_run(
     ruleset_version: str = "v1",
     started_at: datetime | None = None,
     now: datetime | None = None,
-) -> uuid.UUID:
-    """Write one reconciliation run as evidence and return its run id.
+) -> tuple[uuid.UUID, bool]:
+    """Write one reconciliation run as evidence and return (run_id, created).
+
+    `created` is False when an identical completed run already existed and was
+    returned instead of writing a duplicate (a retry), True for a fresh run.
 
     `joined` is the outer-joined frame reconcile.join_records produces.
     `run_timestamp` is the engine's view of "now" (the input cutoff), passed
@@ -127,7 +130,7 @@ def persist_run(
         )
     ).scalar_one_or_none()
     if existing is not None:
-        return existing
+        return existing, False
 
     # The pure engine does the thinking; we only persist what it returns.
     evaluations = rules.evaluate_concepts(joined, contract, {}, run_timestamp)
@@ -227,7 +230,7 @@ def persist_run(
         completed_at=run_timestamp,
     )
     session.flush()
-    return run_id
+    return run_id, True
 
 
 def run_and_persist(session, *, tenant_id: str = DEFAULT_TENANT, now: datetime | None = None) -> dict:
@@ -248,7 +251,7 @@ def run_and_persist(session, *, tenant_id: str = DEFAULT_TENANT, now: datetime |
     salesforce_bytes = reconcile.SALESFORCE_CSV.read_bytes()
     netsuite_bytes = reconcile.NETSUITE_CSV.read_bytes()
 
-    run_id = persist_run(
+    run_id, created = persist_run(
         session, joined=joined, contract=contract, run_timestamp=run_timestamp,
         salesforce_bytes=salesforce_bytes, netsuite_bytes=netsuite_bytes,
         tenant_id=tenant_id, now=now,
@@ -257,4 +260,10 @@ def run_and_persist(session, *, tenant_id: str = DEFAULT_TENANT, now: datetime |
         session, tenant_id=tenant_id, contract=contract,
         now=now or datetime.now(timezone.utc),
     )
-    return {"run_id": str(run_id), **summary}
+    return {
+        "run_id": str(run_id),
+        "created": created,
+        "status": "completed",
+        "input_cutoff": run_timestamp,
+        **summary,
+    }

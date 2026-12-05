@@ -177,3 +177,84 @@ class HealthResponse(BaseModel):
 
     status: Literal["ok"] = "ok"
     service: Literal["revenue-systems-reconciler-api"] = "revenue-systems-reconciler-api"
+
+
+# -------------------------------------------------------------------
+# Incident and run endpoints (Increment 3)
+# -------------------------------------------------------------------
+
+class RunResponse(BaseModel):
+    """Result of triggering a reconciliation run."""
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    created: bool = Field(
+        description="False when an identical completed run already existed (a retry)."
+    )
+    status: str
+    input_cutoff: datetime
+    incident_keys: int
+    episodes: int
+    occurrences: int
+
+
+class IncidentSummary(BaseModel):
+    """One incident episode, addressed by its UUID `id`."""
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    incident_key: str
+    episode_number: int
+    state: str
+    opened_at: datetime
+    last_detected_at: datetime
+    first_clean_at: Optional[datetime] = None
+    correction_sustained_at: Optional[datetime] = None
+    clean_count: int
+    claim_contradicted: bool
+
+
+class IncidentList(BaseModel):
+    """A page of incident episodes."""
+    model_config = ConfigDict(extra="forbid")
+
+    incidents: list[IncidentSummary]
+    total: int
+    limit: int
+    offset: int
+
+
+class Occurrence(BaseModel):
+    """One detection within an episode."""
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    decision_id: Optional[str] = None
+    detected_at: datetime
+    bucket: Optional[str] = None
+    action: Optional[str] = None
+
+
+class ResolutionTrail(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    actor: str
+    resolved_at: datetime
+    contradicted: bool
+
+
+class VerificationTrail(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    actor: str
+    verified_at: datetime
+
+
+class IncidentDetail(IncidentSummary):
+    """An episode with its full evidence trail."""
+
+    occurrences: list[Occurrence]
+    resolution: Optional[ResolutionTrail] = None
+    verification: Optional[VerificationTrail] = None
